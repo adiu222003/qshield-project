@@ -1,0 +1,13 @@
+# Q-Shield local domain blacklist
+# One domain per line (no protocol prefix)
+# Lines starting with # are ignored
+evil-phishing-example.com
+malware-download-site.net
+fake-bank-login.org
+credential-harvest.xyz
+verify-account-security.net
+update-paypal-info.com
+secure-login-microsoft.tk
+apple-id-verify.ml
+google-drive-share.ga
+amazon-order-confirm.cf

@@ -1,0 +1,381 @@
+# 🛡️ Q-Shield: Hybrid QR Code Phishing (Quishing) Detection System
+## Complete Project Report
+
+---
+
+## 1. Problem Statement
+
+**Quishing** (QR Code Phishing) is a rapidly growing cyber threat where attackers embed malicious URLs inside QR codes. Unlike traditional phishing links in emails, QR codes bypass text-based spam filters entirely because the URL is hidden inside an image. Victims scan the code with their phone and are redirected to credential-harvesting pages, malware downloads, or fraudulent payment portals.
+
+**Q-Shield** is a hybrid detection system that combines **Computer Vision**, **Natural Language Processing (OCR)**, **Machine Learning**, and **Real-time Threat Intelligence APIs** to detect malicious QR codes across 12 analysis layers before the user ever visits the dangerous URL.
+
+---
+
+## 2. System Architecture
+
+```
+┌──────────────────────────────────────────────────────────┐
+│                    User Interface                         │
+│              Streamlit Web App (main.py)                   │
+└──────────────────────┬───────────────────────────────────┘
+                       │ HTTP POST /scan
+┌──────────────────────▼───────────────────────────────────┐
+│                   REST API Layer                          │
+│               FastAPI Backend (api.py)                     │
+│              SQLite Scan History Database                  │
+└──────────────────────┬───────────────────────────────────┘
+                       │
+┌──────────────────────▼───────────────────────────────────┐
+│              12-Step Detection Pipeline                    │
+│                   (pipeline.py)                           │
+│                                                          │
+│  1. Image Preprocessing    7. URL Reputation (APIs)      │
+│  2. Image Hash Blacklist   8. Feature Extraction         │
+│  3. QR Code Decoding       9. ML Classification          │
+│  4. Redirect Resolution   10. Landing Page Analysis      │
+│  5. Cloaking Detection    11. URL Heuristic Scoring      │
+│  6. OCR Context Analysis  12. Risk Aggregation + Explain │
+└──────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 3. All Features — Detailed Implementation
+
+### Layer 1: Image Preprocessing (`preprocessing.py`)
+- **What it does:** Normalizes the uploaded QR code image for reliable decoding.
+- **How:** Converts to grayscale → applies adaptive thresholding (Otsu's method) → sharpens using OpenCV kernel filters → resizes if too large.
+- **Why needed:** Real-world QR images are often blurry, rotated, or poorly lit. Preprocessing ensures the decoder can read them.
+
+---
+
+### Layer 2: Image Hash Blacklist (`imghash.py`)
+- **What it does:** Instantly identifies known malicious QR images **before even decoding the URL**.
+- **How:** Computes two hashes for each uploaded image:
+  - **MD5 Hash** — exact binary match
+  - **Perceptual Hash (pHash)** — similarity-based match (catches slightly modified images)
+- Checks these hashes against a local JSON database (`data/malicious_hashes.json`) of pre-registered malicious QR image hashes.
+- **Database:** The hash database was built by processing the **Mendeley Malicious QR Code dataset** using the `build_hash_db.py` script.
+
+---
+
+### Layer 3: QR Code Decoding (`decoder.py`)
+- **What it does:** Extracts the hidden URL string from the QR code grid pattern.
+- **How:** Uses `pyzbar` (ZBar barcode library) and OpenCV to detect and decode QR codes. Falls back to the original unprocessed image if the preprocessed version fails.
+- **Output:** The raw URL embedded in the QR code (e.g., `http://fake-bank-login.cf/verify`).
+
+---
+
+### Layer 4: Redirect Resolution (`redirect.py`)
+- **What it does:** Follows URL shorteners and redirect chains to find the **true final destination**.
+- **How:** Sends an HTTP request and tracks all 3xx redirects (up to 10 hops). Detects if the original URL used a known short-link service (bit.ly, tinyurl.com, t.co, etc.).
+- **Why needed:** Attackers hide malicious URLs behind multiple layers of URL shorteners. The system analyzes the *final* destination, not the shortened link.
+
+---
+
+### Layer 5: Cloaking Detection (`cloaking.py`)
+- **What it does:** Detects if a website shows different content to Desktop vs Mobile users (a common phishing technique).
+- **How:** Makes **two separate HTTP requests** to the final URL:
+  1. One with a **Desktop User-Agent** (Windows Chrome)
+  2. One with a **Mobile User-Agent** (iPhone Safari)
+- Compares the HTML response bodies using text similarity. If similarity drops below 85%, **cloaking is flagged**.
+- **Why needed:** Attackers show a safe Google page to desktop security scanners but a fake login page to mobile phone users who scan the QR code.
+
+---
+
+### Layer 6: OCR Context Analysis (`ocr.py`)
+- **What it does:** Reads human-visible text printed on/around the QR code image.
+- **How:** Uses **Tesseract OCR** engine to extract text from the image. Then:
+  - Checks for **brand names** (PayPal, Google, Amazon, etc.) using fuzzy string matching
+  - Detects **urgency keywords** ("verify", "suspend", "action required")
+  - **Brand Mismatch Detection:** If OCR reads "PayPal" but the URL points to `paypalsecure.cf`, it flags a critical mismatch
+- **Why needed:** Scammers print "Scan to verify your PayPal account" on posters/emails. OCR catches the social engineering context.
+
+---
+
+### Layer 7: URL Reputation Check (`reputation.py`)
+- **What it does:** Queries three external threat intelligence sources in real-time.
+- **Sources used:**
+
+| Source | Type | What it checks |
+|--------|------|----------------|
+| **VirusTotal API v3** | Cloud API | Scans URL against 70+ antivirus engines worldwide |
+| **Google Safe Browsing API v4** | Cloud API | Checks Google's official malware/phishing database |
+| **Local Blacklist** (`data/blacklist.txt`) | Local file | Custom domain blacklist maintained by the project |
+
+- **Scoring:** Blacklist match = +0.4, VirusTotal flagged = +0.3, Google flagged = +0.3 (max 1.0)
+- **Caching:** Results are cached in-memory for 1 hour to avoid API rate limits.
+- **API Keys:** Stored in `.env` file, loaded via `python-dotenv`.
+
+---
+
+### Layer 8: URL Feature Extraction (`features.py`)
+- **What it does:** Converts a raw URL string into a numerical feature vector for the ML model.
+- **27 engineered features extracted:**
+
+| Category | Features |
+|----------|----------|
+| **Length** | `url_length`, `domain_length`, `path_length`, `query_length` |
+| **Structure** | `subdomain_count`, `path_depth`, `query_param_count`, `has_https` |
+| **Character Stats** | `dot_count`, `hyphen_count`, `underscore_count`, `at_count`, `percent_count`, `digit_ratio`, `letter_ratio`, `special_ratio` |
+| **Entropy** | `url_entropy` (Shannon entropy of full URL), `domain_entropy` |
+| **Flags** | `has_ip_address`, `has_port`, `is_free_hosting`, `has_suspicious_tld` |
+| **Keywords** | `suspicious_keyword_count`, `keyword_ratio` |
+| **Brand Impersonation** | `brand_in_subdomain`, `brand_in_path` |
+| **Domain Age** | `domain_age_days` (optional WHOIS lookup) |
+
+- **Key implementation detail:** Brand impersonation only flags when a brand name (e.g., "paypal") appears in the subdomain/path but does NOT match the registered domain — preventing false positives on `www.paypal.com`.
+
+---
+
+### Layer 9: ML Classification (`model.py`)
+
+> **This is the core intelligence of the system.**
+
+#### Architecture: Stacked Ensemble Classifier
+
+```
+                ┌─────────────────────┐
+                │   27 URL Features   │
+                └──────────┬──────────┘
+                           │
+              ┌────────────┼────────────┐
+              ▼                         ▼
+   ┌───────────────────┐    ┌───────────────────┐
+   │  Random Forest    │    │    XGBoost         │
+   │  (200 trees,      │    │  (200 estimators,  │
+   │   max_depth=12)   │    │   max_depth=6,     │
+   │                   │    │   learning_rate=0.1)│
+   └────────┬──────────┘    └────────┬──────────┘
+            │ probability              │ probability
+            └────────────┬─────────────┘
+                         ▼
+              ┌───────────────────┐
+              │ Logistic Regression│ ← Meta-Learner
+              │ (Stacking Layer)  │
+              └────────┬──────────┘
+                       ▼
+              ┌───────────────────┐
+              │ Isotonic          │ ← Probability
+              │ Calibration       │   Calibration
+              └────────┬──────────┘
+                       ▼
+              Final Probability (0.0 – 1.0)
+```
+
+#### How training works (`scripts/train.py`):
+
+1. **Load** the compiled `data/dataset.csv` (411,048 URLs with binary labels)
+2. **Extract** 27 features from each URL using `features.py`
+3. **Generate out-of-fold predictions** from both Random Forest and XGBoost using 5-fold cross-validation
+4. **Stack** those predictions as meta-features and train the Logistic Regression meta-learner
+5. **Refit** both base learners on the full training data
+6. **Calibrate** the final probabilities using **Isotonic Regression** (ensures output probabilities are well-calibrated — 80% confidence truly means 80% of the time)
+7. **Save** the trained model to `models/qshield_model.joblib`
+
+#### Why Stacked Ensemble + Calibration?
+- **Random Forest** excels at catching non-linear patterns (e.g., combinations of features)
+- **XGBoost** excels at boosting weak signals into strong predictions
+- **Stacking** lets a meta-learner learn *which base model to trust* in different situations
+- **Isotonic Calibration** ensures the probability output is reliable and interpretable
+
+---
+
+### Layer 10: Landing Page Analysis (`page_analyzer.py`)
+- **What it does:** Fetches and inspects the actual HTML of the final destination page.
+- **Checks performed:**
+  - Login/credential form detection (`<input type="password">`)
+  - Brand name detection in page content
+  - Domain-Brand mismatch (brand on page doesn't match URL domain)
+  - Suspicious JavaScript patterns (e.g., keyloggers, form hijacking)
+  - External resource loading from multiple different domains
+
+---
+
+### Layer 11: URL Heuristic Scoring (`url_heuristic.py`)
+- **What it does:** Deterministic, rule-based scoring that catches zero-day phishing URLs that aren't in any database yet.
+- **Rules checked (each adds penalty points):**
+  - Suspicious TLD (`.tk`, `.ml`, `.cf`, `.xyz`, etc.)
+  - Brand name impersonation in domain
+  - Missing HTTPS
+  - Urgency keywords in URL path
+  - Excessive hyphens (3+)
+  - Very long URLs (>75 characters)
+  - Free hosting platform (weebly, vercel, netlify, etc.)
+- **Why needed:** Google Safe Browsing and VirusTotal take days to flag new phishing sites. This module catches them instantly based on URL patterns.
+
+---
+
+### Layer 12: Risk Aggregation & Explanation (`aggregator.py` + `explainer.py`)
+- **What it does:** Combines all module scores into a final 0–100 risk score.
+- **Weighted scoring formula:**
+
+| Module | Weight | Why |
+|--------|--------|-----|
+| ML Classification | 40% | Most accurate signal, trained on 411K real URLs |
+| URL Heuristic | 35% | Catches zero-day phishing instantly |
+| OCR Analysis | 15% | Social engineering context from image text |
+| URL Reputation | 10% | External API confirmations |
+
+- **Classification thresholds:**
+  - **0–30 → SAFE** (green)
+  - **31–60 → WARNING** (yellow)
+  - **61–100 → DANGEROUS** (red)
+
+- **Special overrides:**
+  - **ML Override:** If ML probability ≥ 90% AND at least one other signal supports it → force score ≥ 70 (DANGEROUS)
+  - **Hash Override:** If image hash matches known malicious QR → force score ≥ 75
+  - **Trusted Domain Whitelist:** For legitimate domains (google.com, github.com, etc.), ML contribution is capped at 50% and overrides are disabled to prevent false positives
+
+---
+
+## 4. Databases Used
+
+### A. Training Datasets (for ML Model)
+
+| Dataset | Source | Size | Format | Label Mapping |
+|---------|--------|------|--------|---------------|
+| **Kaggle URL Dataset** | Kaggle (open source) | ~651,000 URLs | CSV: `url, type` | benign→0, phishing/defacement/malware→1 |
+| **PhishTank** | PhishTank community | ~56,000 URLs | CSV: `phish_id, url, ...` | All→1 (verified phishing) |
+| **OpenPhish** | OpenPhish feed | ~295 URLs | Plain text (1 URL/line) | All→1 (active phishing) |
+| **Tranco Top Sites** | Tranco (academic ranking) | Top 3,000 domains | CSV: `rank, domain` | All→0 (guaranteed safe) |
+
+**Final compiled dataset:** `data/dataset.csv` — **411,048 URLs** (205,524 benign + 205,524 malicious), perfectly balanced.
+
+### B. Image Hash Database
+
+| Database | Source | Format | Purpose |
+|----------|--------|--------|---------|
+| **Malicious Hashes** (`data/malicious_hashes.json`) | Mendeley QR Dataset | JSON: `{md5: label, phash: label}` | Instant image recognition of known malicious QR codes |
+
+### C. Runtime Databases
+
+| Database | File | Type | Purpose |
+|----------|------|------|---------|
+| **Scan History** | `data/scan_history.db` | SQLite | Stores all past scan results (timestamp, URL, score, classification, full JSON result) for audit trail |
+| **Local Blacklist** | `data/blacklist.txt` | Text file | Custom domain blacklist for instant reputation checks |
+| **Reputation Cache** | In-memory (Python dict) | RAM cache | Caches API responses for 1 hour to avoid rate limits |
+
+### D. External APIs (Real-time)
+
+| API | Provider | Purpose | Free Tier |
+|-----|----------|---------|-----------|
+| **VirusTotal API v3** | Google/VirusTotal | Scans URLs against 70+ antivirus engines | 4 requests/minute |
+| **Google Safe Browsing API v4** | Google | Checks Google's official threat database | 10,000 requests/day |
+
+---
+
+## 5. Technology Stack
+
+| Component | Technology |
+|-----------|-----------|
+| **Language** | Python 3.10+ |
+| **ML Framework** | scikit-learn, XGBoost |
+| **Computer Vision** | OpenCV (cv2), pyzbar |
+| **OCR** | Tesseract OCR (pytesseract) |
+| **Backend API** | FastAPI + Uvicorn |
+| **Frontend UI** | Streamlit |
+| **Database** | SQLite3 |
+| **Data Processing** | pandas, NumPy |
+| **URL Parsing** | tldextract, urllib |
+| **Hashing** | hashlib (MD5), imagehash (pHash) |
+| **Model Explainability** | SHAP (SHapley Additive Explanations) |
+| **Charts** | Plotly |
+| **HTTP Requests** | requests library |
+| **Environment** | python-dotenv |
+
+---
+
+## 6. Novelty of This Project
+
+### What makes Q-Shield unique compared to existing solutions:
+
+**1. Hybrid Multi-Modal Analysis**
+Unlike traditional URL scanners that only check a text URL, or QR scanners that just decode and open, Q-Shield combines **image analysis** (hashing, OCR), **URL analysis** (features, heuristics), **network analysis** (redirects, cloaking), and **ML intelligence** into a single unified pipeline. No existing tool does all of these together for QR codes.
+
+**2. Zero-Day Detection Without Databases**
+Most security tools rely on blacklists (VirusTotal, Google Safe Browsing). Phishing sites are often brand new and not yet in any database. Q-Shield's **URL Heuristic Scorer** and **ML Model** can detect zero-day phishing URLs based purely on lexical patterns — no database lookup required.
+
+**3. Perceptual Image Hashing**
+Using pHash (perceptual hashing) allows detection of malicious QR codes even when attackers slightly modify the image (resize, add noise, change colors). Traditional MD5 hashing would miss these variants.
+
+**4. Anti-Cloaking Mechanism**
+The dual User-Agent request technique (Desktop vs Mobile) is borrowed from advanced web security research. Few existing QR scanners perform this check.
+
+**5. Stacked Ensemble with Isotonic Calibration**
+The ML model doesn't use a single algorithm — it stacks Random Forest + XGBoost + Logistic Regression meta-learner + Isotonic probability calibration. This multi-layer approach produces well-calibrated probability scores that are interpretable and reliable.
+
+**6. OCR-URL Cross-Validation**
+The system reads text from the QR code image (via OCR) and cross-references detected brands against the actual URL domain. This catches social engineering attacks where the visual context ("Scan to verify your PayPal") contradicts the actual destination URL.
+
+**7. Explainable AI (XAI)**
+The system uses **SHAP (SHapley Additive Explanations)** to show which URL features contributed most to the ML model's decision — making the system interpretable and trustworthy for security analysts.
+
+---
+
+## 7. Project File Structure
+
+```
+qshield_project/
+├── app/
+│   ├── api.py              # FastAPI REST backend
+│   └── main.py             # Streamlit web UI
+├── qshield/               # Core detection modules
+│   ├── preprocessing.py    # Image normalization
+│   ├── imghash.py          # MD5 + pHash blacklist
+│   ├── decoder.py          # QR code → URL extraction
+│   ├── redirect.py         # URL shortener resolution
+│   ├── cloaking.py         # Desktop vs Mobile detection
+│   ├── ocr.py              # Tesseract text extraction
+│   ├── reputation.py       # VirusTotal + GSB + blacklist
+│   ├── features.py         # 27 URL feature extraction
+│   ├── model.py            # Stacked Ensemble ML model
+│   ├── page_analyzer.py    # HTML page inspection
+│   ├── url_heuristic.py    # Rule-based URL scoring
+│   ├── aggregator.py       # Weighted score combination
+│   ├── explainer.py        # Human-readable explanations
+│   ├── pipeline.py         # 12-step orchestrator
+│   ├── config.py           # All settings & thresholds
+│   └── utils.py            # Logging & helpers
+├── scripts/
+│   ├── ingest_dataset.py   # Build training dataset
+│   ├── train.py            # Train the ML model
+│   └── evaluate.py         # Model evaluation metrics
+├── data/
+│   ├── dataset.csv         # 411K training URLs
+│   ├── blacklist.txt       # Local domain blacklist
+│   ├── malicious_hashes.json # Known bad QR hashes
+│   ├── scan_history.db     # SQLite scan history
+│   └── external/           # Raw source datasets
+│       ├── kaggle_urls.csv
+│       ├── phishtank.csv
+│       └── openphish.txt
+├── models/
+│   └── qshield_model.joblib # Trained ML model
+├── .env                    # API keys (VirusTotal, GSB)
+└── requirements.txt
+```
+
+---
+
+## 8. How to Run
+
+```bash
+# 1. Activate virtual environment
+venv\Scripts\activate
+
+# 2. Start the FastAPI backend
+uvicorn app.api:app --reload --port 8000
+
+# 3. In another terminal, start Streamlit UI
+streamlit run app/main.py --server.port 8502
+
+# 4. Open browser → http://localhost:8502
+# 5. Upload a QR code image → get instant analysis
+```
+
+---
+
+## 9. Summary for Professor
+
+> Q-Shield is a **production-grade, hybrid quishing detection system** that processes QR code images through **12 independent analysis layers** — combining computer vision (image hashing, OCR), machine learning (stacked ensemble trained on 411K real-world URLs from Kaggle, PhishTank, and OpenPhish), real-time threat intelligence (VirusTotal API, Google Safe Browsing API), and deterministic heuristic rules. The system's key novelty lies in its multi-modal approach: it doesn't just check the URL — it analyzes the image itself, reads surrounding text via OCR, follows hidden redirects, detects mobile-vs-desktop cloaking attacks, and uses an explainable ML model with SHAP analysis. This makes it capable of detecting **zero-day phishing attacks** that traditional blacklist-based scanners would miss entirely.
